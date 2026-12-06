@@ -7,10 +7,20 @@ import os
 import shutil
 import tempfile
 import base64
+from datetime import datetime
 
 app = Flask(__name__)
 
-# Chrome Extension को अनुमति देने के लिए CORS Headers
+# அனுமதிக்கப்பட்ட Access Codes (இங்கே நீங்கள் யாருக்கு வேண்டுமானாலும் Code சேர்க்கலாம் / நீக்கலாம்)
+ALLOWED_PINS = {
+    "ADMIN2026": "Kasi Jeeva (Admin)",
+    "FAC01": "Faculty 1",
+    "FAC02": "Faculty 2",
+    "FAC03": "Faculty 3",
+    "FAC04": "Faculty 4",
+    "FAC05": "Faculty 5"
+}
+
 @app.after_request
 def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
@@ -107,16 +117,38 @@ def upload_pdf():
     shutil.make_archive(zip_path, "zip", output_dir)
     return send_file(f"{zip_path}.zip", as_attachment=True, download_name="passport_photos.zip")
 
+@app.route("/api/verify", methods=["POST", "OPTIONS"])
+def api_verify():
+    if request.method == "OPTIONS":
+        return "", 204
+    data = request.get_json(silent=True) or {}
+    pin = str(data.get("pin", "")).strip()
+    if pin not in ALLOWED_PINS:
+        print(f"[DENIED] Invalid PIN attempt: {pin} at {datetime.now()}", flush=True)
+        return jsonify({"error": "Invalid Access Code"}), 403
+    
+    user_name = ALLOWED_PINS[pin]
+    print(f"[START] User: {user_name} ({pin}) started automation at {datetime.now()}", flush=True)
+    return jsonify({"status": "ok", "user": user_name})
+
 @app.route("/api/extract", methods=["POST", "OPTIONS"])
 def api_extract():
     if request.method == "OPTIONS":
         return "", 204
+    pin = str(request.form.get("pin", "")).strip()
+    if pin not in ALLOWED_PINS:
+        print(f"[DENIED] Invalid PIN on PDF upload: {pin} at {datetime.now()}", flush=True)
+        return jsonify({"error": "Invalid Access Code"}), 403
+
     if "pdf_file" not in request.files:
         return jsonify({"error": "No PDF file"}), 400
     file = request.files["pdf_file"]
     photos = extract_photos_from_pdf(file.read())
     if not photos:
         return jsonify({"error": "No photos found in PDF"}), 400
+
+    user_name = ALLOWED_PINS[pin]
+    print(f"[PDF EXTRACT] User: {user_name} ({pin}) extracted {len(photos)} photos at {datetime.now()}", flush=True)
 
     result = {}
     for name, img_bytes in photos:
