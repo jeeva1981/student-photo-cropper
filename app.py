@@ -1,4 +1,4 @@
-from flask import Flask, request, send_file, render_template_string
+from flask import Flask, request, send_file, render_template_string, jsonify
 import fitz
 from PIL import Image
 import io
@@ -6,8 +6,17 @@ import re
 import os
 import shutil
 import tempfile
+import base64
 
 app = Flask(__name__)
+
+# Chrome Extension को अनुमति देने के लिए CORS Headers
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "POST, GET, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -40,31 +49,12 @@ HTML_PAGE = """
 </html>
 """
 
-@app.route("/")
-def index():
-    return render_template_string(HTML_PAGE)
-
-@app.route("/upload", methods=["POST"])
-def upload_pdf():
-    if "pdf_file" not in request.files:
-        return "PDF ஃபைல் இல்லை!", 400
-
-    file = request.files["pdf_file"]
-    if file.filename == "":
-        return "ஃபைல் தேர்ந்தெடுக்கப்படவில்லை!", 400
-
-    temp_dir = tempfile.mkdtemp()
-    output_dir = os.path.join(temp_dir, "passport_photos")
-    os.makedirs(output_dir, exist_ok=True)
-
-    pdf_bytes = file.read()
+def extract_photos_from_pdf(pdf_bytes):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-
-    count = 0
+    photos = []
     for page_num in range(len(doc)):
         page = doc[page_num]
         text = page.get_text("text")
-
         match = re.search(r"Name of the Student\s*:\s*(.+)", text)
         if match:
             student_name = match.group(1).strip()
@@ -77,26 +67,61 @@ def upload_pdf():
             bbox = img_info["bbox"]
             w = bbox[2] - bbox[0]
             h = bbox[3] - bbox[1]
-
             if bbox[0] > 300 and bbox[1] < 350 and h > w:
                 xref = img_info["xref"]
                 base_image = doc.extract_image(xref)
                 image = Image.open(io.BytesIO(base_image["image"]))
-
                 passport_img = image.resize((413, 531), Image.Resampling.LANCZOS)
-                output_filename = os.path.join(output_dir, f"{safe_name}.jpg")
-                passport_img.convert("RGB").save(output_filename, "JPEG", quality=95)
-                count += 1
+                
+                img_byte_arr = io.BytesIO()
+                passport_img.convert("RGB").save(img_byte_arr, format="JPEG", quality=95)
+                photos.append((safe_name, img_byte_arr.getvalue()))
                 break
+    return photos
 
-    if count == 0:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE)
+
+@app.route("/upload", methods=["POST"])
+def upload_pdf():
+    if "pdf_file" not in request.files:
+        return "PDF ஃபைல் இல்லை!", 400
+    file = request.files["pdf_file"]
+    if file.filename == "":
+        return "ஃபைல் தேர்ந்தெடுக்கப்படவில்லை!", 400
+
+    photos = extract_photos_from_pdf(file.read())
+    if not photos:
         return "இந்த PDF-ல் மாணவர் போட்டோக்கள் எதுவும் கிடைக்கவில்லை!", 400
+
+    temp_dir = tempfile.mkdtemp()
+    output_dir = os.path.join(temp_dir, "passport_photos")
+    os.makedirs(output_dir, exist_ok=True)
+
+    for name, img_bytes in photos:
+        with open(os.path.join(output_dir, f"{name}.jpg"), "wb") as f:
+            f.write(img_bytes)
 
     zip_path = os.path.join(temp_dir, "passport_photos")
     shutil.make_archive(zip_path, "zip", output_dir)
-
     return send_file(f"{zip_path}.zip", as_attachment=True, download_name="passport_photos.zip")
+
+@app.route("/api/extract", methods=["POST", "OPTIONS"])
+def api_extract():
+    if request.method == "OPTIONS":
+        return "", 204
+    if "pdf_file" not in request.files:
+        return jsonify({"error": "No PDF file"}), 400
+    file = request.files["pdf_file"]
+    photos = extract_photos_from_pdf(file.read())
+    if not photos:
+        return jsonify({"error": "No photos found in PDF"}), 400
+
+    result = {}
+    for name, img_bytes in photos:
+        result[name] = base64.b64encode(img_bytes).decode("utf-8")
+    return jsonify({"count": len(result), "photos": result})
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
