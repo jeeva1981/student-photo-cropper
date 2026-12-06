@@ -224,4 +224,132 @@ def extract_photos_from_pdf(pdf_bytes):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     photos = []
     for page_num in range(len(doc)):
-        page
+        page = doc[page_num]
+        text = page.get_text("text")
+        match = re.search(r"Name of the Student\s*:\s*(.+)", text)
+        if match:
+            student_name = match.group(1).strip()
+            safe_name = re.sub(r'[\\/*?:"<>|]', "", student_name)
+        else:
+            continue
+
+        img_list = page.get_image_info(xrefs=True)
+        for img_info in img_list:
+            bbox = img_info["bbox"]
+            w = bbox[2] - bbox[0]
+            h = bbox[3] - bbox[1]
+            if bbox[0] > 300 and bbox[1] < 350 and h > w:
+                xref = img_info["xref"]
+                base_image = doc.extract_image(xref)
+                image = Image.open(io.BytesIO(base_image["image"]))
+                passport_img = image.resize((413, 531), Image.Resampling.LANCZOS)
+                
+                img_byte_arr = io.BytesIO()
+                passport_img.convert("RGB").save(img_byte_arr, format="JPEG", quality=95)
+                photos.append((safe_name, img_byte_arr.getvalue()))
+                break
+    return photos
+
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE)
+
+@app.route("/admin", methods=["GET", "POST"])
+def admin_panel():
+    if request.args.get("logout"):
+        session.pop("is_admin", None)
+        return redirect(url_for("admin_panel"))
+
+    if not session.get("is_admin"):
+        error = None
+        if request.method == "POST":
+            entered_pin = request.form.get("admin_pin", "").strip()
+            if entered_pin == ADMIN_PIN:
+                session["is_admin"] = True
+                return redirect(url_for("admin_panel"))
+            else:
+                error = "தவறான Admin PIN!"
+        return render_template_string(ADMIN_LOGIN_HTML, error=error)
+
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "add_pin":
+            new_pin = request.form.get("new_pin", "").strip()
+            new_name = request.form.get("new_name", "").strip()
+            if new_pin and new_name:
+                ALLOWED_PINS[new_pin] = new_name
+                add_log("Admin", ADMIN_PIN, f"Added PIN: {new_pin} ({new_name})", "SUCCESS")
+        elif action == "delete_pin":
+            del_pin = request.form.get("del_pin", "").strip()
+            if del_pin in ALLOWED_PINS and del_pin != ADMIN_PIN:
+                removed_name = ALLOWED_PINS.pop(del_pin)
+                add_log("Admin", ADMIN_PIN, f"Blocked PIN: {del_pin} ({removed_name})", "SUCCESS")
+        return redirect(url_for("admin_panel"))
+
+    return render_template_string(ADMIN_DASHBOARD_HTML, pins=ALLOWED_PINS, logs=USAGE_LOGS, admin_pin=ADMIN_PIN)
+
+@app.route("/upload", methods=["POST"])
+def upload_pdf():
+    if "pdf_file" not in request.files:
+        return "PDF ஃபைல் இல்லை!", 400
+    file = request.files["pdf_file"]
+    if file.filename == "":
+        return "ஃபைல் தேர்ந்தெடுக்கப்படவில்லை!", 400
+
+    photos = extract_photos_from_pdf(file.read())
+    if not photos:
+        return "இந்த PDF-ல் மாணவர் போட்டோக்கள் எதுவும் கிடைக்கவில்லை!", 400
+
+    temp_dir = tempfile.mkdtemp()
+    output_dir = os.path.join(temp_dir, "passport_photos")
+    os.makedirs(output_dir, exist_ok=True)
+
+    for name, img_bytes in photos:
+        with open(os.path.join(output_dir, f"{name}.jpg"), "wb") as f:
+            f.write(img_bytes)
+
+    zip_path = os.path.join(temp_dir, "passport_photos")
+    shutil.make_archive(zip_path, "zip", output_dir)
+    return send_file(f"{zip_path}.zip", as_attachment=True, download_name="passport_photos.zip")
+
+@app.route("/api/verify", methods=["POST", "OPTIONS"])
+def api_verify():
+    if request.method == "OPTIONS":
+        return "", 204
+    data = request.get_json(silent=True) or {}
+    pin = str(data.get("pin", "")).strip()
+    if pin not in ALLOWED_PINS:
+        add_log("Unknown", pin, "Attempted Start with invalid PIN", "DENIED")
+        return jsonify({"error": "Invalid Access Code"}), 403
+    
+    user_name = ALLOWED_PINS[pin]
+    add_log(user_name, pin, "Started UMIS Automation", "SUCCESS")
+    return jsonify({"status": "ok", "user": user_name})
+
+@app.route("/api/extract", methods=["POST", "OPTIONS"])
+def api_extract():
+    if request.method == "OPTIONS":
+        return "", 204
+    pin = str(request.form.get("pin", "")).strip()
+    if pin not in ALLOWED_PINS:
+        add_log("Unknown", pin, "Attempted PDF upload with invalid PIN", "DENIED")
+        return jsonify({"error": "Invalid Access Code"}), 403
+
+    if "pdf_file" not in request.files:
+        return jsonify({"error": "No PDF file"}), 400
+    file = request.files["pdf_file"]
+    photos = extract_photos_from_pdf(file.read())
+    if not photos:
+        return jsonify({"error": "No photos found in PDF"}), 400
+
+    user_name = ALLOWED_PINS[pin]
+    add_log(user_name, pin, f"Extracted {len(photos)} photos from PDF", "SUCCESS")
+
+    result = {}
+    for name, img_bytes in photos:
+        result[name] = base64.b64encode(img_bytes).decode("utf-8")
+    return jsonify({"count": len(result), "photos": result})
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
