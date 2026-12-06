@@ -14,11 +14,11 @@ app = Flask(__name__)
 # அனுமதிக்கப்பட்ட Access Codes (இங்கே நீங்கள் யாருக்கு வேண்டுமானாலும் Code சேர்க்கலாம் / நீக்கலாம்)
 ALLOWED_PINS = {
     "ADMIN2026": "Kasi Jeeva (Admin)",
-    "FAC01": "Faculty 1",
-    "FAC02": "Faculty 2",
-    "FAC03": "Faculty 3",
-    "FAC04": "Faculty 4",
-    "FAC05": "Faculty 5"
+    "12345": "Faculty 1",
+    "98765": "Faculty 2",
+    "11122": "Faculty 3",
+    "22211": "Faculty 4",
+    "11223": "Faculty 5"
 }
 
 @app.after_request
